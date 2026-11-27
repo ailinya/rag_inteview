@@ -1,0 +1,216 @@
+name: zhiyu
+
+x-service: &service
+  restart: unless-stopped
+  networks: [infra, local-access]
+
+x-probe: &probe
+  interval: 10s
+  timeout: 5s
+  retries: 6
+  start_period: 20s
+
+services:
+  postgres:
+    <<: *service
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+    ports: ["127.0.0.1:${POSTGRES_PORT:-15432}:5432"]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./infra/postgres/01-vector.sql:/docker-entrypoint-initdb.d/01-vector.sql:ro
+    healthcheck:
+      <<: *probe
+      test:
+        - CMD-SHELL
+        - >-
+          PGPASSWORD="$$POSTGRES_PASSWORD" psql -X -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+          -v ON_ERROR_STOP=1 -Atc "SELECT '[1,2]'::vector <-> '[1,2]'::vector" | grep -qx 0
+
+  redis-broker:
+    <<: *service
+    image: redis:7-alpine
+    environment:
+      REDISCLI_AUTH: ${REDIS_BROKER_PASSWORD:?set REDIS_BROKER_PASSWORD}
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory-policy
+      - noeviction
+      - --requirepass
+      - ${REDIS_BROKER_PASSWORD:?set REDIS_BROKER_PASSWORD}
+    ports: ["127.0.0.1:${REDIS_BROKER_PORT:-16379}:6379"]
+    volumes: [redis-broker-data:/data]
+    healthcheck:
+      <<: *probe
+      test: ["CMD-SHELL", "redis-cli --raw ping | grep -qx PONG"]
+
+  elasticsearch:
+    <<: *service
+    build: ./infra/elasticsearch
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "true"
+      xpack.security.http.ssl.enabled: "false"
+      xpack.security.autoconfiguration.enabled: "false"
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:?set ELASTIC_PASSWORD}
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports: ["127.0.0.1:${ELASTICSEARCH_PORT:-19200}:9200"]
+    volumes: [elasticsearch-data:/usr/share/elasticsearch/data]
+    healthcheck:
+      <<: *probe
+      start_period: 90s
+      test:
+        - CMD-SHELL
+        - >-
+          curl -fsS -u "elastic:$$ELASTIC_PASSWORD"
+          'http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s'
+          | grep -Eq '"status":"(green|yellow)"'
+
+  rustfs:
+    <<: *service
+    image: rustfs/rustfs@sha256:ed9210d6411d77ffceb70d94b964a3cb7d225983368bc25bebe01e995293dcc2
+    environment:
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY}
+      RUSTFS_VOLUMES: /data/rustfs0
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_BUCKET: ${RUSTFS_BUCKET:-zhiyu-private}
+    ports:
+      - "127.0.0.1:${RUSTFS_PORT:-19000}:9000"
+      - "127.0.0.1:${RUSTFS_CONSOLE_PORT:-19001}:9001"
+    volumes:
+      - rustfs-data:/data
+      - ./infra/rustfs/create-bucket.sh:/opt/create-bucket.sh:ro
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health/ready"]
+
+  kibana-setup:
+    image: python:3.12-slim
+    restart: "no"
+    networks: [infra]
+    depends_on:
+      elasticsearch: {condition: service_healthy}
+    environment:
+      ELASTIC_PASSWORD: ${ELASTIC_PASSWORD:?set ELASTIC_PASSWORD}
+      KIBANA_SYSTEM_PASSWORD: ${KIBANA_SYSTEM_PASSWORD:?set KIBANA_SYSTEM_PASSWORD}
+    volumes:
+      - ./infra/kibana/setup.py:/opt/setup.py:ro
+    command: ["python", "/opt/setup.py"]
+
+  kibana:
+    <<: *service
+    image: kibana:8.17.0
+    depends_on:
+      kibana-setup: {condition: service_completed_successfully}
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]'
+      ELASTICSEARCH_USERNAME: kibana_system
+      ELASTICSEARCH_PASSWORD: ${KIBANA_SYSTEM_PASSWORD:?set KIBANA_SYSTEM_PASSWORD}
+      XPACK_SECURITY_ENCRYPTIONKEY: ${KIBANA_SESSION_KEY:?set KIBANA_SESSION_KEY}
+      XPACK_ENCRYPTEDSAVEDOBJECTS_ENCRYPTIONKEY: ${KIBANA_OBJECTS_KEY:?set KIBANA_OBJECTS_KEY}
+      XPACK_REPORTING_ENCRYPTIONKEY: ${KIBANA_REPORTING_KEY:?set KIBANA_REPORTING_KEY}
+      I18N_LOCALE: zh-CN
+      TELEMETRY_ENABLED: "false"
+    ports: ["127.0.0.1:${KIBANA_PORT:-15601}:5601"]
+    volumes: [kibana-data:/usr/share/kibana/data]
+    healthcheck:
+      <<: *probe
+      start_period: 90s
+      test: ["CMD", "curl", "--noproxy", "*", "-fsS", "http://127.0.0.1:5601/api/status"]
+
+  pgadmin:
+    <<: *service
+    image: dpage/pgadmin4@sha256:3591b3d02910dcd817dec6fcaa681c278ba6966945283dd0ea0042731c330c83
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:-admin@zhiyu.dev}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:?set PGADMIN_PASSWORD}
+      PGADMIN_SERVER_JSON_FILE: /tmp/zhiyu-servers.json
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
+    entrypoint: ["/venv/bin/python", "/opt/start-pgadmin.py"]
+    ports: ["127.0.0.1:${PGADMIN_PORT:-15050}:80"]
+    volumes:
+      - pgadmin-data:/var/lib/pgadmin
+      - ./infra/pgadmin/start.py:/opt/start-pgadmin.py:ro
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "wget", "-Y", "off", "-qO", "/dev/null", "http://127.0.0.1/misc/ping"]
+
+  redisinsight:
+    <<: *service
+    image: redis/redisinsight:2.70.1
+    depends_on:
+      redis-broker: {condition: service_healthy}
+    environment:
+      RI_REDIS_HOST: redis-broker
+      RI_REDIS_PORT: "6379"
+      RI_REDIS_USERNAME: default
+      RI_REDIS_PASSWORD: ${REDIS_BROKER_PASSWORD:?set REDIS_BROKER_PASSWORD}
+      RI_REDIS_ALIAS: Zhiyu Broker
+      RI_ENCRYPTION_KEY: ${REDISINSIGHT_KEY:?set REDISINSIGHT_KEY}
+    ports: ["127.0.0.1:${REDISINSIGHT_PORT:-15540}:5540"]
+    volumes: [redisinsight-data:/data]
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5540/api/health/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+
+  prometheus:
+    <<: *service
+    networks: [infra]
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-otlp-receiver
+    volumes:
+      - prometheus-data:/prometheus
+      - ./infra/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "wget", "-Y", "off", "-q", "-O", "/dev/null", "http://127.0.0.1:9090/-/ready"]
+
+  grafana:
+    <<: *service
+    image: grafana/grafana:12.1.1
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:?set GRAFANA_ADMIN_USER}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?set GRAFANA_ADMIN_PASSWORD}
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      NO_PROXY: "localhost,127.0.0.1,prometheus"
+    depends_on:
+      prometheus: {condition: service_healthy}
+    ports: ["127.0.0.1:${GRAFANA_PORT:-13000}:3000"]
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./infra/grafana-datasource.yml:/etc/grafana/provisioning/datasources/prometheus.yml:ro
+    healthcheck:
+      <<: *probe
+      test: ["CMD", "wget", "-Y", "off", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/health"]
+
+networks:
+  local-access:
+    driver: bridge
+  infra:
+    driver: bridge
+    internal: true
+
+volumes:
+  postgres-data:
+  redis-broker-data:
+  elasticsearch-data:
+  rustfs-data:
+  prometheus-data:
+  grafana-data:
+  kibana-data:
+  pgadmin-data:
+  redisinsight-data:
